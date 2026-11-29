@@ -4,7 +4,7 @@ A small REST service (Go + PostgreSQL) with a React frontend. It ingests deliver
  
 - **Backend:** Go, Echo, pgx (plain SQL), PostgreSQL 16
 - **Frontend:** React, TypeScript, Tailwind CSS (Vite)
-- **Run with:** Docker Compose (app + database)
+- **Run with:** Docker Compose (database, API and frontend all start together)
 ---
  
 ## Table of contents
@@ -25,10 +25,10 @@ A small REST service (Go + PostgreSQL) with a React frontend. It ingests deliver
 ### Prerequisites
  
 - Docker and Docker Compose
-- Node.js 20+ (only for the frontend dev server)
+- Node.js 20+ (only if you want to run the frontend dev server outside Docker)
 - Go 1.21+ (only if you want to run the unit tests outside Docker)
 - `curl` (and optionally `jq` for pretty output)
-### 1. Start the backend and the database
+### 1. Start everything (database, API and frontend)
  
 ```bash
 git clone https://github.com/vaasu44/vendor-payout.git
@@ -36,12 +36,15 @@ cd vendor-payout
 docker compose up --build
 ```
  
-This starts two containers:
+This builds and starts three containers:
  
-| Service | What it is | Port |
+| Service | What it is | URL |
 |---|---|---|
-| `db` | PostgreSQL 16 (user/password/db: `payout`) | internal |
-| `app` | The Go API | `8080` |
+| `db` | PostgreSQL 16 (user/password/db: `payout`) | internal only |
+| `app` | The Go API | http://localhost:8080 |
+| `frontend` | React UI, built and served by nginx (nginx also proxies the API) | **http://localhost:3000** |
+ 
+The first build takes a few minutes (Go modules and npm packages are downloaded). When it finishes, open **http://localhost:3000** in your browser.
  
 The `app` container waits for the database healthcheck, then creates the tables automatically on startup (`internal/repository/schema.sql`). No manual migration step is needed.
  
@@ -52,9 +55,16 @@ curl -s "localhost:8080/payouts?week=2026-W47"
 # []
 ```
  
-### 2. Start the frontend
+The same call also works through the frontend container, which proves the nginx proxy is wired correctly:
  
-In a second terminal:
+```bash
+curl -s "localhost:3000/payouts?week=2026-W47"
+# []
+```
+ 
+### 2. (Optional) Frontend development mode
+ 
+For hot reload while editing the UI, keep `docker compose up` running and, in a second terminal:
  
 ```bash
 cd frontend
@@ -62,7 +72,7 @@ npm install
 npm run dev
 ```
  
-Open **http://localhost:5173**. The Vite dev server proxies `/payouts` and `/shipments` to `localhost:8080`, so no CORS setup is needed.
+Open **http://localhost:5173**. The Vite dev server proxies `/payouts` and `/shipments` to `localhost:8080`, so the `app` container must be running.
  
 ### Useful commands
  
@@ -74,6 +84,15 @@ docker compose exec db psql -U payout -d payout   # open a SQL shell
 ```
  
 > Credentials in `docker-compose.yml` are for local development only.
+ 
+### Troubleshooting
+ 
+| Symptom | Fix |
+|---|---|
+| Port 8080 or 3000 already in use | Stop the other program, or change the left-hand port in `docker-compose.yml` (for example `"3001:80"`) |
+| `502 Bad Gateway` in the browser | The API is not up yet or crashed. Run `docker compose logs app` |
+| Upload fails with `413` | The file is larger than the nginx limit (50 MB). Raise `client_max_body_size` in `frontend/nginx.conf` |
+| Stale data from an earlier run | `docker compose down -v && docker compose up --build` |
  
 ---
  
@@ -92,6 +111,8 @@ vendor-payout/
 │       ├── payout.go             # pure logic: slab math, status rules, week parsing
 │       └── payout_test.go        # unit tests
 ├── frontend/                     # React + TypeScript + Tailwind UI
+│   ├── Dockerfile                # builds the UI, serves it with nginx
+│   └── nginx.conf                # serves static files, proxies the API to the Go app
 ├── Dockerfile
 └── docker-compose.yml
 ```
@@ -381,6 +402,7 @@ The API and UI were additionally verified end to end by hand, including duplicat
 - **Calculation is atomic.** Aggregation and upserts run in a single transaction. If anything fails, nothing is written.
 - **Status changes are atomic and race-safe.** The transition runs in a transaction that locks the payout row (`SELECT ... FOR UPDATE`), checks the rule in the domain layer, then updates. Two concurrent `send` calls cannot both succeed: the second one waits, sees `SENT`, and gets `409`.
 - **Idempotent recalculation.** `INSERT ... ON CONFLICT (vendor_code, week) DO UPDATE ... WHERE status = 'DRAFT'` means re-running a calculation refreshes DRAFT payouts only. Approved and sent payouts are frozen.
+- **One origin for the browser.** In Docker the frontend is built into static files and served by nginx, which also proxies `/payouts` and `/shipments` to the Go container. The browser talks to a single origin, so no CORS configuration is needed, and nginx allows uploads up to 50 MB.
 - **Public IDs are UUIDs.** Internal integer IDs are never exposed in API responses or URLs.
 - **Business rules live in `domain`.** The calculation and the transition table are pure functions, which makes them trivial to test and to change.
 - **Schema is created at startup** with `CREATE TABLE IF NOT EXISTS`, so `docker compose up` works with no extra step. For a production system I would use a migration tool.
@@ -417,5 +439,5 @@ Other limitations:
  
 - No integration tests against a real database (unit tests cover the domain logic, and the API was tested manually).
 - No authentication or authorization.
-- The frontend runs with `npm run dev` and is not part of the Compose file.
+- The frontend has no automated tests (it was verified manually end to end).
  
