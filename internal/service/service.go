@@ -116,12 +116,29 @@ func parseRow(rec []string, idx map[string]int) (repository.Shipment, string) {
 	return sh, ""
 }
 
+// func (s *Service) Calculate(ctx context.Context, week string) ([]domain.Payout, error) {
+// 	from, to, err := domain.ParseISOWeek(week)
+// 	if err != nil {
+// 		return nil, fmt.Errorf("%w: %v", domain.ErrBadInput, err)
+// 	}
+// 	return s.repo.CalculateWeek(ctx, week, from, to, domain.Calculate)
+// }
+
 func (s *Service) Calculate(ctx context.Context, week string) ([]domain.Payout, error) {
 	from, to, err := domain.ParseISOWeek(week)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", domain.ErrBadInput, err)
 	}
-	return s.repo.CalculateWeek(ctx, week, from, to, domain.Calculate)
+
+	slabs, err := s.repo.GetSlabs(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	calc := func(count, heavy int) (domain.Money, domain.Money, domain.Money, error) {
+		return domain.CalculateDy(count, heavy, slabs)
+	}
+	return s.repo.CalculateWeek(ctx, week, from, to, calc)
 }
 
 func (s *Service) List(ctx context.Context, week string, limit, offset int) ([]domain.Payout, error) {

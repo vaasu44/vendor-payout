@@ -53,7 +53,7 @@ func scan(row pgx.Row, p *domain.Payout) error {
 // CalculateWeek: aggregate + upsert in ONE transaction (atomic).
 // Only DRAFT payouts are recalculated; APPROVED/SENT are never touched.
 func (r *Repo) CalculateWeek(ctx context.Context, week string, from, to time.Time,
-	calc func(count, heavy int) (domain.Money, domain.Money, domain.Money)) ([]domain.Payout, error) {
+	calc func(count, heavy int) (domain.Money, domain.Money, domain.Money, error)) ([]domain.Payout, error) {
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -86,8 +86,12 @@ func (r *Repo) CalculateWeek(ctx context.Context, week string, from, to time.Tim
 	}
 
 	for _, a := range aggs {
-		g, t, n := calc(a.count, a.heavy)
-		_, err := tx.Exec(ctx,
+		// g, t, n := calc(a.count, a.heavy)
+		g, t, n, err := calc(a.count, a.heavy)
+		if err != nil {
+			return nil, err
+		}
+		_, err = tx.Exec(ctx,
 			`INSERT INTO payouts (vendor_code, week, shipment_count, gross, tds, net)
 			 VALUES ($1,$2,$3,$4,$5,$6)
 			 ON CONFLICT (vendor_code, week) DO UPDATE
@@ -132,6 +136,52 @@ func list(ctx context.Context, q querier, week string, limit, offset int) ([]dom
 
 func (r *Repo) List(ctx context.Context, week string, limit, offset int) ([]domain.Payout, error) {
 	return list(ctx, r.db, week, limit, offset)
+}
+
+// GetSlabs reads the active rate card (slabs) from the payout_slabs table.
+func (r *Repo) GetSlabs(ctx context.Context) ([]domain.PayoutSlab, error) {
+	rows, err := r.db.Query(ctx, `
+        SELECT
+            min_shipments,
+            max_shipments,
+            rate_paise,
+            heavy_surcharge_paise,
+            (tds_rate * 100)::INTEGER
+        FROM payout_slabs
+        WHERE active = TRUE
+        ORDER BY min_shipments
+    `)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var slabs []domain.PayoutSlab
+
+	for rows.Next() {
+		var slab domain.PayoutSlab
+		var maxShipment *int
+
+		err := rows.Scan(
+			&slab.MinShipment,
+			&maxShipment,
+			&slab.Rate,
+			&slab.HeavyStructure,
+			&slab.TDSPoints,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		slab.MaxShipment = maxShipment
+		slabs = append(slabs, slab)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return slabs, nil
 }
 
 // Transition locks the row, checks the rule, updates. Two concurrent
