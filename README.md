@@ -308,32 +308,250 @@ curl -i "localhost:8080/payouts?limit=0"
  
 ## Business rules
  
-### Rate card (per vendor, per ISO week)
- 
+### Configurable payout rate card
+
+Payout calculations are driven by the `payout_slabs` table in PostgreSQL. Shipment rates, heavy-shipment surcharges and TDS percentages can be configured in the database without changing the Go calculation logic.
+
+Default configuration:
+
+| Minimum shipments | Maximum shipments | Rate per shipment | TDS |
+|---:|---:|---:|---:|
+| 1 | 500 | ₹12.00 | 2.00% |
+| 501 | Unlimited (`NULL`) | ₹10.00 | 2.00% |
+
+Additional rules:
+
 | Rule | Amount |
-|---|---|
-| Shipments 1 to 500 | ₹12.00 each |
-| Shipments 501 and above | ₹10.00 each |
-| Weight surcharge | +₹2.00 for each shipment with `weight_kg > 5` (strictly greater) |
- 
-```
+|---|---:|
+| Heavy shipment threshold | More than 5 kg |
+| Heavy shipment surcharge | ₹2.00 per shipment |
+| TDS | Configurable percentage |
+
+The shipment count is calculated per vendor per ISO week. Slabs are applied progressively: the first 500 shipments use the first slab rate, and shipments above 500 use the next slab rate.
+
+**Calculation:**
+
+```text
+SlabAmount = Sum of shipment counts × applicable slab rates
+
+WeightSurcharge = HeavyShipmentCount × HeavySurcharge
+
 Gross = SlabAmount + WeightSurcharge
-TDS   = 2% of Gross
-Net   = Gross - TDS
+
+TDS = Gross × ConfiguredTDSPercentage
+
+Net = Gross - TDS
 ```
- 
-Every amount is rounded to 2 decimals, half-up.
- 
-**Worked example** (520 shipments, 10 of them over 5 kg):
- 
+
+A shipment is considered heavy only when `weight_kg > 5`. A shipment weighing exactly 5 kg does not receive the surcharge.
+
+### Worked example
+
+For 520 shipments, with 10 shipments weighing more than 5 kg:
+
 | Component | Calculation | Amount (₹) |
+|---|---|---:|
+| First slab | 500 × 12 | 6,000.00 |
+| Second slab | 20 × 10 | 200.00 |
+| Weight surcharge | 10 × 2 | 20.00 |
+| Gross | 6,000 + 200 + 20 | 6,220.00 |
+| TDS (2%) | 6,220 × 2% | 124.40 |
+| Net | 6,220 − 124.40 | 6,095.60 |
+
+If the configured TDS rate is changed to 2.60%, the calculation becomes:
+
+- Gross: ₹6,220.00
+- TDS: ₹161.72
+- Net: ₹6,058.28
+
+---
+
+## Database schema
+
+Three tables are used in `internal/repository/schema.sql`.
+
+### `shipments`
+
+Stores the raw uploaded shipment records.
+
+| Column | Type | Notes |
 |---|---|---|
-| Slab | (500 × 12) + (20 × 10) | 6200.00 |
-| Surcharge | 10 × 2 | 20.00 |
-| Gross | | 6220.00 |
-| TDS (2%) | | 124.40 |
-| Net | | 6095.60 |
- 
+| id | BIGSERIAL | Internal primary key |
+| vendor_code | TEXT | Vendor identifier |
+| shipment_id | TEXT | UNIQUE, used for duplicate detection |
+| delivered_at | DATE | Shipment delivery date |
+| weight_kg | NUMERIC | CHECK (`weight_kg > 0`) |
+
+Index: `(delivered_at, vendor_code)` for weekly aggregation.
+
+### `payouts`
+
+Stores one calculated payout per vendor per week.
+
+| Column | Type | Notes |
+|---|---|---|
+| id | UUID | Public ID generated using `gen_random_uuid()` |
+| vendor_code | TEXT | Vendor identifier |
+| week | TEXT | ISO week, e.g. `2026-W47` |
+| shipment_count | INT | Number of shipments |
+| gross | BIGINT | Gross amount in paise |
+| tds | BIGINT | TDS amount in paise |
+| net | BIGINT | Net amount in paise |
+| status | TEXT | `DRAFT`, `APPROVED` or `SENT` |
+| created_at | TIMESTAMPTZ | Creation timestamp |
+| updated_at | TIMESTAMPTZ | Last update timestamp |
+
+Constraint: `UNIQUE (vendor_code, week)`.
+
+### `payout_slabs`
+
+Stores the configurable payout rate card.
+
+| Column | Type | Notes |
+|---|---|---|
+| id | BIGSERIAL | Primary key |
+| min_shipments | INTEGER | Minimum shipment count for the slab |
+| max_shipments | INTEGER, nullable | Maximum shipment count; NULL means unlimited |
+| rate_paise | BIGINT | Per-shipment payout rate in paise |
+| heavy_weight_kg | NUMERIC | Heavy shipment weight threshold; currently the application uses a fixed 5 kg threshold |
+| heavy_surcharge_paise | BIGINT | Additional payout per heavy shipment, in paise |
+| tds_rate | NUMERIC(5,2) | Configurable TDS percentage, e.g. 2.00 or 2.60 |
+| active | BOOLEAN | Indicates whether the slab is active |
+
+The repository retrieves active slabs ordered by `min_shipments` and passes them to the domain calculation function.
+
+The domain layer validates the slab configuration, including shipment ranges and consistent surcharge and TDS settings.
+
+---
+
+## Money precision and TDS calculation
+
+### Integer-based money representation
+
+The application uses integer arithmetic for monetary calculations to avoid floating-point precision errors.
+
+- PostgreSQL `BIGINT` stores monetary amounts in paise.
+- Go uses `int64` through the `domain.Money` type.
+- PostgreSQL `NUMERIC(5,2)` stores the configurable TDS percentage.
+- TDS percentages are converted into integer basis points before calculation.
+- Amounts are converted into rupees with two decimal places only when creating API responses.
+
+Examples:
+
+| Value | Internal representation |
+|---|---:|
+| ₹12.00 | 1200 paise |
+| ₹2.00 | 200 paise |
+| ₹6,220.00 | 622000 paise |
+| 2.00% TDS | 200 basis points |
+| 2.60% TDS | 260 basis points |
+| 5.25% TDS | 525 basis points |
+
+### TDS percentage conversion
+
+The database stores the TDS percentage in the `tds_rate` column as `NUMERIC(5,2)`.
+
+The repository converts the percentage into integer basis points using:
+
+```sql
+(tds_rate * 100)::INTEGER
+```
+
+Examples:
+
+```text
+2.00 × 100 = 200 basis points
+2.60 × 100 = 260 basis points
+5.25 × 100 = 525 basis points
+```
+
+This allows the Go calculation to work with integer values instead of floating-point percentages.
+
+### TDS calculation in Go
+
+The application uses integer arithmetic with half-up rounding:
+
+```go
+tds := (gross*Money(tdsRate) + 5000) / 10000
+```
+
+Where:
+
+- `gross` is the gross payout in paise.
+- `tdsRate` is the TDS percentage in basis points.
+- `10000` represents 100% in basis points.
+- `5000` is the rounding adjustment for half-up rounding.
+- The result is the TDS amount in paise.
+
+#### Example 1: Gross ₹26.00 with 2.60% TDS
+
+```text
+Gross = 2600 paise
+TDS rate = 260 basis points
+
+TDS = (2600 × 260 + 5000) / 10000
+    = 681000 / 10000
+    = 68 paise
+
+TDS = ₹0.68
+
+Net = ₹26.00 - ₹0.68
+    = ₹25.32
+```
+
+#### Example 2: Gross ₹12.00 with 2.60% TDS
+
+```text
+Gross = 1200 paise
+TDS rate = 260 basis points
+
+TDS = (1200 × 260 + 5000) / 10000
+    = 317000 / 10000
+    = 31 paise
+
+TDS = ₹0.31
+
+Net = ₹12.00 - ₹0.31
+    = ₹11.69
+```
+
+### Why use integer arithmetic?
+
+Using `float32` or `float64` for financial calculations can introduce binary floating-point representation errors. Decimal values such as 0.1 cannot always be represented exactly in binary floating-point.
+
+Using integer paise with `int64` provides:
+
+- Accurate monetary storage and arithmetic.
+- Support for configurable TDS percentages with two decimal places.
+- Predictable half-up rounding to the nearest paise.
+- Consistency between PostgreSQL storage and Go calculations.
+- Conversion to rupees only at the API response boundary.
+
+The implementation should also validate input ranges to prevent integer overflow when multiplying very large monetary amounts.
+
+---
+
+## Design decisions and assumptions
+
+### Configurable payout slabs
+
+- Payout slabs are stored in PostgreSQL instead of being hardcoded in the calculation function.
+- Each slab defines a minimum shipment count, optional maximum shipment count and payout rate in paise.
+- Active slabs are retrieved from the database for weekly payout calculations.
+- The domain layer applies slabs progressively.
+- TDS is configurable through the `tds_rate` column.
+- Updating the database rate card does not require modifying or rebuilding the Go application.
+
+### Precision-safe financial calculations
+
+- Monetary values are represented as integer paise using Go `int64`.
+- PostgreSQL uses `BIGINT` for gross, TDS, net and slab monetary values.
+- TDS is stored as `NUMERIC(5,2)` and converted into integer basis points.
+- TDS is calculated using integer multiplication and half-up rounding.
+- API responses convert paise into rupees with two decimal places.
+
+This avoids floating-point arithmetic in monetary calculations and ensures consistent results across database storage, business logic and API responses.
+
 ### Workflow
  
 ```
@@ -375,7 +593,30 @@ Index: `(delivered_at, vendor_code)` for the weekly aggregation.
 Constraint: `UNIQUE (vendor_code, week)`.
  
 There is deliberately no foreign key between the two tables. `payouts` is derived data: it is computed from the shipments of a vendor whose `delivered_at` falls inside the week.
- 
+
+ **`payout_slabs`** stores the configurable payout rate card used to calculate vendor payouts.
+
+| Column | Type | Notes |
+|---|---|---|
+| id | BIGSERIAL | Primary key |
+| min_shipments | INTEGER | Minimum shipment count for the slab |
+| max_shipments | INTEGER | Maximum shipment count; `NULL` means unlimited |
+| rate_paise | BIGINT | Per-shipment payout rate in **paise** |
+| heavy_weight_kg | NUMERIC | Heavy shipment threshold (default 5 kg) |
+| heavy_surcharge_paise | BIGINT | Additional amount per heavy shipment in **paise** |
+| tds_rate | NUMERIC(5,2) | Configurable TDS percentage (e.g. 2.00%, 2.60%) |
+| active | BOOLEAN | Whether the slab is active |
+
+**Default slab configuration:**
+
+| min_shipments | max_shipments | rate_paise | heavy_weight_kg | heavy_surcharge_paise | tds_rate |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 500 | 1200 | 5 | 200 | 2.00 |
+| 501 | NULL | 1000 | 5 | 200 | 2.00 |
+
+The final slab has `NULL` as its maximum shipment count, meaning there is no upper limit.
+
+TDS is fetched dynamically from this table and converted into integer basis points for precision-safe calculations in Go.
 ---
  
 ## Running the tests
